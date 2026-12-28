@@ -9,9 +9,9 @@
 (function (global) {
   "use strict";
 
-  const SCHEMA_VERSION = "2.0.0";
+  const SCHEMA_VERSION = "2.1.0";
   const DB_NAME = "energy_gym_pwa_db";
-  const DB_VERSION = 2;
+  const DB_VERSION = 3;
 
   const STORES = [
     "meta",
@@ -29,7 +29,8 @@
     "stocktakes",
     "expenses",
     "auditLogs",
-    "syncConflicts"
+    "syncConflicts",
+    "posTransactions"
   ];
 
   const PERMISSIONS = [
@@ -43,6 +44,7 @@
     { key: "manage_inventory", label: "إضافة وتعديل وحذف أصناف المخزون" },
     { key: "perform_stocktake", label: "إجراء الجرد اليومي" },
     { key: "edit_stocktake", label: "تعديل نتائج الجرد" },
+    { key: "use_cashier", label: "استخدام صفحة الكاشير (اليومية)" },
     { key: "sell_products", label: "بيع المنتجات والمكملات" },
     { key: "manage_expenses", label: "إدارة المصروفات" },
     { key: "view_reports", label: "عرض التقارير وهامش الربح" },
@@ -554,7 +556,7 @@
           isSystem: true,
           permissions: [
             "manage_branches", "manage_systems", "manage_players",
-            "record_attendance", "record_payments", "perform_stocktake",
+            "use_cashier", "record_attendance", "record_payments", "perform_stocktake",
             "edit_stocktake", "sell_products", "manage_expenses",
             "view_reports", "export_data"
           ]
@@ -563,13 +565,13 @@
           id: "shift_supervisor",
           name: "مشرف شيفت",
           isSystem: true,
-          permissions: ["manage_players", "record_attendance", "record_payments", "perform_stocktake", "sell_products"]
+          permissions: ["manage_players", "use_cashier", "record_attendance", "record_payments", "perform_stocktake", "sell_products"]
         },
         {
           id: "reception",
           name: "استقبال",
           isSystem: true,
-          permissions: ["manage_players", "record_attendance", "record_payments", "sell_products"]
+          permissions: ["manage_players", "use_cashier", "record_attendance", "record_payments", "sell_products"]
         },
         {
           id: "accountant",
@@ -1673,6 +1675,281 @@
       return { fromDate, toDate, branchId, rows, summary };
     }
 
+
+    /* ---------------- Cashier POS & Super Admin Daily Journal ---------------- */
+    async checkoutCashierTransaction({ branchId, customerName = "", playerId = null, items = [], amountPaid = 0, paymentMethod = "cash", note = "" }) {
+      this.assertPermission("use_cashier", "ليس لديك صلاحية استخدام الكاشير");
+      if (!branchId) throw new Error("يرجى اختيار الفرع");
+      if (!Array.isArray(items) || items.length === 0) throw new Error("سلة الكاشير فارغة — أضف خدمة أو منتجاً أولاً");
+
+      let totalAmount = 0;
+      const receiptItems = [];
+      const lowStockAlerts = [];
+      const today = todayStr();
+
+      // Calculate total first and validate stock
+      for (const it of items) {
+        const qty = Math.max(1, Number(it.qty || 1));
+        const unitPrice = round2(it.unitPrice || 0);
+        if (it.kind === "product") {
+          const inv = (this._cache.inventory || []).find((x) => x.id === it.itemId);
+          if (!inv) throw new Error(`الصنف غير موجود: ${it.label}`);
+          if (inv.stockSaleUnits < qty) {
+            throw new Error(`الرصيد غير كافٍ للصنف "${inv.name}" (المتاح: ${inv.stockSaleUnits} ${inv.saleUnit})`);
+          }
+        }
+        const lineTotal = round2(unitPrice * qty);
+        totalAmount = round2(totalAmount + lineTotal);
+      }
+
+      const paid = round2(amountPaid);
+      const changeDue = round2(paid - totalAmount);
+      if (paid < totalAmount && paymentMethod === "cash") {
+        // Allow partial only if clearly noted, otherwise warn
+        throw new Error(`المبلغ المدفوع (${paid}) أقل من المطلوب (${totalAmount})`);
+      }
+
+      // Process each item into respective stores
+      for (const it of items) {
+        const qty = Math.max(1, Number(it.qty || 1));
+        const unitPrice = round2(it.unitPrice || 0);
+        const lineTotal = round2(unitPrice * qty);
+
+        if (it.kind === "existing_checkin") {
+          if (!it.playerId) throw new Error("يرجى اختيار اللاعب المشترك");
+          const pl = (this._cache.players || []).find((p) => p.id === it.playerId);
+          if (!pl) throw new Error("اللاعب غير موجود");
+          if (pl.sessionsRemaining <= 0) throw new Error(`رصيد حصص "${pl.fullName}" صفر`);
+          const updatedPl = {
+            ...pl,
+            sessionsRemaining: pl.sessionsRemaining - 1,
+            updatedAt: nowISO(),
+            syncStatus: "pending"
+          };
+          await this._put("players", updatedPl);
+          await this._put("attendance", {
+            id: uid("att"),
+            playerId: pl.id,
+            branchId,
+            systemId: pl.systemId,
+            date: today,
+            note: `حضور من الكاشير — ${pl.fullName}`,
+            recordedBy: this.currentUser.id,
+            updatedAt: nowISO(),
+            syncStatus: "pending"
+          });
+          receiptItems.push({ kind: it.kind, label: it.label || `حضور اشتراك: ${pl.fullName}`, qty: 1, unitPrice: 0, lineTotal: 0, remainingAfter: updatedPl.sessionsRemaining });
+        } else if (it.kind === "dropin_session") {
+          await this._put("payments", {
+            id: uid("pay"),
+            playerId: playerId || null,
+            branchId,
+            systemId: it.systemId || null,
+            type: "session",
+            amount: lineTotal,
+            date: today,
+            note: `${customerName ? customerName + " - " : ""}${it.label}`,
+            createdBy: this.currentUser.id,
+            updatedAt: nowISO(),
+            syncStatus: "pending"
+          });
+          receiptItems.push({ kind: it.kind, label: it.label, qty, unitPrice, lineTotal, systemId: it.systemId || null });
+        } else if (it.kind === "new_subscription") {
+          const sys = (this._cache.systems || []).find((s) => s.id === it.systemId);
+          const subType = it.subscriptionType || "monthly";
+          const subMeta = SUBSCRIPTION_TYPES.find((t) => t.key === subType) || SUBSCRIPTION_TYPES[0];
+          const sessions = sys ? (sys.sessionsLimit[subType] || subMeta.defaultSessions) : subMeta.defaultSessions;
+          const endDate = daysOffsetStr(subMeta.days || 30);
+          const newPlayer = await this._put("players", {
+            id: uid("pl"),
+            fullName: (customerName || it.customerName || "عميل جديد").trim(),
+            phone: (it.phone || "0000000000").trim(),
+            gender: it.gender || "male",
+            branchId,
+            systemId: it.systemId,
+            subscriptionType: subType,
+            startDate: today,
+            endDate,
+            sessionsTotal: sessions,
+            sessionsRemaining: sessions,
+            totalFee: lineTotal,
+            paidAmount: lineTotal,
+            deferredAmount: 0,
+            status: "active",
+            notes: `تم التسجيل من الكاشير`,
+            createdAt: nowISO(),
+            updatedAt: nowISO(),
+            syncStatus: "pending"
+          });
+          await this._put("payments", {
+            id: uid("pay"),
+            playerId: newPlayer.id,
+            branchId,
+            systemId: it.systemId,
+            type: "subscription",
+            amount: lineTotal,
+            date: today,
+            note: `اشتراك جديد من الكاشير: ${newPlayer.fullName} (${subMeta.label})`,
+            createdBy: this.currentUser.id,
+            updatedAt: nowISO(),
+            syncStatus: "pending"
+          });
+          receiptItems.push({ kind: it.kind, label: it.label, qty: 1, unitPrice, lineTotal, playerId: newPlayer.id });
+        } else if (it.kind === "product") {
+          const inv = (this._cache.inventory || []).find((x) => x.id === it.itemId);
+          const newStock = round2(inv.stockSaleUnits - qty);
+          await this._put("inventory", {
+            ...inv,
+            stockSaleUnits: newStock,
+            updatedAt: nowISO(),
+            syncStatus: "pending"
+          });
+          const totalBuy = round2(qty * inv.buyPricePerSaleUnit);
+          const profit = round2(lineTotal - totalBuy);
+          await this._put("sales", {
+            id: uid("sal"),
+            itemId: inv.id,
+            itemName: inv.name,
+            branchId,
+            qty,
+            buyUnitPrice: inv.buyPricePerSaleUnit,
+            sellUnitPrice: unitPrice,
+            totalBuy,
+            totalSell: lineTotal,
+            profit,
+            date: today,
+            note: `كاشير${customerName ? " - " + customerName : ""}`,
+            soldBy: this.currentUser.id,
+            updatedAt: nowISO(),
+            syncStatus: "pending"
+          });
+          if (newStock <= inv.lowStockThreshold) {
+            lowStockAlerts.push({ id: inv.id, name: inv.name, remaining: newStock, unit: inv.saleUnit, threshold: inv.lowStockThreshold });
+          }
+          receiptItems.push({ kind: it.kind, label: inv.name, qty, unitPrice, lineTotal, itemId: inv.id });
+        }
+      }
+
+      const tx = await this._put("posTransactions", {
+        id: uid("pos"),
+        date: today,
+        time: new Date().toTimeString().slice(0, 8),
+        branchId,
+        branchName: this.getBranchName(branchId),
+        customerName: (customerName || "عميل نقدي").trim(),
+        items: receiptItems,
+        totalAmount,
+        amountPaid: paid,
+        changeDue: Math.max(0, changeDue),
+        paymentMethod,
+        note: (note || "").trim(),
+        cashierId: this.currentUser.id,
+        cashierName: this.currentUser.fullName,
+        createdAt: nowISO(),
+        updatedAt: nowISO(),
+        syncStatus: "pending"
+      });
+
+      await this._log(
+        "cashier_checkout",
+        "posTransaction",
+        tx.id,
+        `إيصال كاشير #${tx.id.slice(-5)} (${tx.branchName}) - ${tx.customerName}: مطلوب ${totalAmount} / مدفوع ${paid} / باقي ${tx.changeDue}`
+      );
+
+      return { transaction: tx, lowStockAlerts };
+    }
+
+    getSuperAdminDailyJournal({ date = null, branchId = "all" } = {}) {
+      this.assertSuperAdmin("داشبورد اليومية متاح للمدير العام (Super Admin) فقط");
+      const targetDate = date || todayStr();
+      const branches = this.getBranches();
+      const targetBranches = branchId && branchId !== "all"
+        ? branches.filter((b) => b.id === branchId)
+        : branches;
+
+      const txs = (this._cache.posTransactions || []).filter((t) => t.date === targetDate);
+      const payments = (this._cache.payments || []).filter((p) => p.date === targetDate);
+      const sales = (this._cache.sales || []).filter((s) => s.date === targetDate);
+      const attendance = (this._cache.attendance || []).filter((a) => a.date === targetDate);
+
+      const byBranch = targetBranches.map((b) => {
+        const bt = txs.filter((t) => t.branchId === b.id);
+        const bp = payments.filter((p) => p.branchId === b.id);
+        const bs = sales.filter((s) => s.branchId === b.id);
+        const ba = attendance.filter((a) => a.branchId === b.id);
+
+        const sessionsCount = bp.filter((p) => p.type === "session").length;
+        const sessionsRev = round2(bp.filter((p) => p.type === "session").reduce((a, x) => a + x.amount, 0));
+        const subsRev = round2(bp.filter((p) => p.type === "subscription" || p.type === "installment").reduce((a, x) => a + x.amount, 0));
+        const salesRev = round2(bs.reduce((a, x) => a + x.totalSell, 0));
+        const salesProfit = round2(bs.reduce((a, x) => a + x.profit, 0));
+        const totalRev = round2(sessionsRev + subsRev + salesRev);
+        const totalPaidPOS = round2(bt.reduce((a, x) => a + x.amountPaid, 0));
+        const totalChangePOS = round2(bt.reduce((a, x) => a + x.changeDue, 0));
+
+        return {
+          branchId: b.id,
+          branchName: b.name,
+          txCount: bt.length,
+          checkinsCount: ba.length,
+          sessionsCount,
+          sessionsRev,
+          subsRev,
+          salesRev,
+          salesProfit,
+          totalRev,
+          totalPaidPOS,
+          totalChangePOS
+        };
+      });
+
+      const totals = byBranch.reduce((acc, r) => {
+        acc.txCount += r.txCount;
+        acc.checkinsCount += r.checkinsCount;
+        acc.sessionsCount += r.sessionsCount;
+        acc.sessionsRev = round2(acc.sessionsRev + r.sessionsRev);
+        acc.subsRev = round2(acc.subsRev + r.subsRev);
+        acc.salesRev = round2(acc.salesRev + r.salesRev);
+        acc.salesProfit = round2(acc.salesProfit + r.salesProfit);
+        acc.totalRev = round2(acc.totalRev + r.totalRev);
+        acc.totalPaidPOS = round2(acc.totalPaidPOS + r.totalPaidPOS);
+        acc.totalChangePOS = round2(acc.totalChangePOS + r.totalChangePOS);
+        return acc;
+      }, { txCount: 0, checkinsCount: 0, sessionsCount: 0, sessionsRev: 0, subsRev: 0, salesRev: 0, salesProfit: 0, totalRev: 0, totalPaidPOS: 0, totalChangePOS: 0 });
+
+      const filteredTxs = branchId === "all" ? txs : txs.filter((t) => t.branchId === branchId);
+      const filteredSales = branchId === "all" ? sales : sales.filter((s) => s.branchId === branchId);
+      const filteredPayments = branchId === "all" ? payments : payments.filter((p) => p.branchId === branchId);
+
+      return {
+        date: targetDate,
+        branchId,
+        byBranch,
+        totals,
+        transactions: filteredTxs.slice().reverse(),
+        sales: filteredSales.slice().reverse(),
+        payments: filteredPayments.slice().reverse()
+      };
+    }
+
+    exportDailyJournalCSV(journal) {
+      this.assertSuperAdmin("تصدير اليومية متاح للمدير العام فقط");
+      const headers = ["الوقت", "الفرع", "العميل", "الكاشير", "التفاصيل", "المطلوب", "المدفوع", "الباقي", "طريقة الدفع"];
+      const rows = journal.transactions.map((t) => [
+        t.time || t.date,
+        this.getBranchName(t.branchId),
+        t.customerName,
+        t.cashierName,
+        (t.items || []).map((i) => `${i.label} ×${i.qty}`).join(" | "),
+        t.totalAmount,
+        t.amountPaid,
+        t.changeDue,
+        t.paymentMethod
+      ]);
+      return buildCSV(headers, rows);
+    }
+
     /* ---------------- Exports (JSON, CSV UTF-8 BOM, Query/Qwery) ---------------- */
     exportFullSnapshotJSON() {
       this.assertPermission("export_data");
@@ -1893,7 +2170,7 @@
     getSyncSummary() {
       let pendingCount = 0;
       let conflictCount = (this._cache.syncConflicts || []).filter((c) => !c.resolved).length;
-      ["users", "branches", "shifts", "systems", "players", "payments", "inventory", "sales", "stocktakes", "expenses"].forEach((s) => {
+      ["users", "branches", "shifts", "systems", "players", "payments", "inventory", "sales", "stocktakes", "expenses", "posTransactions"].forEach((s) => {
         pendingCount += (this._cache[s] || []).filter((x) => x.syncStatus === "pending").length;
       });
       return {

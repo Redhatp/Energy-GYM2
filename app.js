@@ -21,11 +21,22 @@
     playerStatusFilter: "all",
     expenseCategoryFilter: "all",
     auditSearch: "",
+    dailyDate: new Date().toISOString().slice(0, 10),
+    dailyBranch: "all",
+    cashierBranch: "",
+    cashierCustomerName: "",
+    cashierCart: [],
+    cashierPaid: "",
+    cashierMethod: "cash",
+    cashierNote: "",
+    cashierProductSearch: "",
     deferredInstallPrompt: null
   };
 
   const NAV_ITEMS = [
     { id: "dashboard", label: "لوحة التحكم", icon: "📊" },
+    { id: "cashier", label: "الكاشير (اليومية)", icon: "🧾", perm: "use_cashier" },
+    { id: "daily_journal", label: "يومية المدير العام", icon: "🛡️", superOnly: true },
     { id: "players", label: "اللاعبون والاشتراكات", icon: "👥", perm: "manage_players" },
     { id: "branches", label: "الفروع والشيفتات", icon: "🏢" },
     { id: "systems", label: "أنظمة الجيم", icon: "🏋️" },
@@ -126,7 +137,7 @@
 
   function renderNav() {
     const nav = document.getElementById("nav-list");
-    nav.innerHTML = NAV_ITEMS.filter((item) => !item.perm || core.hasPermission(item.perm)).map((item) => `
+    nav.innerHTML = NAV_ITEMS.filter((item) => (!item.superOnly || core.currentUser?.roleId === "super_admin") && (!item.perm || core.hasPermission(item.perm))).map((item) => `
       <button type="button" class="nav-item ${state.view === item.id ? "active" : ""}" data-view="${item.id}">
         <span>${item.icon}</span>
         <span>${esc(item.label)}</span>
@@ -172,6 +183,8 @@
     const content = document.getElementById("main-content");
     switch (state.view) {
       case "dashboard": renderDashboard(content); break;
+      case "cashier": renderCashier(content); break;
+      case "daily_journal": renderDailyJournal(content); break;
       case "players": renderPlayers(content); break;
       case "branches": renderBranches(content); break;
       case "systems": renderSystems(content); break;
@@ -1562,6 +1575,442 @@
       toast("تمت إعادة ضبط البيانات التجريبية", "success");
       renderApp();
     }));
+  }
+
+
+  /* --------------------------------------------------------------------------
+   * 11. Cashier / POS View (Combined Receipt, Change Calculator, Low Stock Alert)
+   * -------------------------------------------------------------------------- */
+  function renderCashier(el) {
+    const branches = core.getBranches().filter((b) => b.active !== false);
+    if (!state.cashierBranch || !branches.find((b) => b.id === state.cashierBranch)) {
+      state.cashierBranch = (state.globalBranch !== "all" ? state.globalBranch : branches[0]?.id) || "";
+    }
+    const players = core.getAll("players").filter((p) => !state.cashierBranch || p.branchId === state.cashierBranch);
+    const systems = core.getAll("systems").filter((s) => s.active !== false);
+    const allProducts = core.getAll("inventory").filter((i) => !state.cashierBranch || i.branchId === state.cashierBranch);
+    const pq = state.cashierProductSearch.trim().toLowerCase();
+    const products = pq ? allProducts.filter((i) => i.name.toLowerCase().includes(pq) || i.category.toLowerCase().includes(pq)) : allProducts;
+
+    const total = Math.round(state.cashierCart.reduce((acc, it) => acc + (Number(it.unitPrice) || 0) * (Number(it.qty) || 1), 0) * 100) / 100;
+    const paidNum = state.cashierPaid === "" ? 0 : Number(state.cashierPaid);
+    const change = Math.round((paidNum - total) * 100) / 100;
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const recentTxs = core.getAll("posTransactions")
+      .filter((t) => t.date === todayStr && (!state.cashierBranch || t.branchId === state.cashierBranch))
+      .slice(-8).reverse();
+
+    el.innerHTML = `
+      <div class="grid-2" style="align-items:start;">
+        <!-- Left/Start Column: Quick Actions & Products -->
+        <div>
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">بيانات العملية (الكاشير)</h3>
+              <select id="pos-branch" style="width:auto;">
+                ${branches.map((b) => `<option value="${esc(b.id)}" ${state.cashierBranch === b.id ? "selected" : ""}>${esc(b.name)}</option>`).join("")}
+              </select>
+            </div>
+            <div class="form-grid">
+              <div class="form-group">
+                <label>اسم العميل / اللاعب</label>
+                <input id="pos-customer" type="text" placeholder="مثال: مازن سمير / أحمد سالم" value="${esc(state.cashierCustomerName)}" />
+              </div>
+              <div class="form-group">
+                <label>تسجيل حضور اشتراك حالي</label>
+                <div class="flex" style="flex-wrap:nowrap;">
+                  <select id="pos-existing-player" style="flex:1;">
+                    <option value="">-- اختر مشتركاً --</option>
+                    ${players.map((p) => `<option value="${esc(p.id)}">${esc(p.fullName)} (${p.sessionsRemaining} حصة)</option>`).join("")}
+                  </select>
+                  <button type="button" class="btn btn-info btn-sm" id="pos-add-checkin">+ حضور</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><h3 class="card-title">إضافة حصة منفصلة أو اشتراك جديد</h3></div>
+            <div class="form-grid">
+              <div class="form-group">
+                <label>نظام الجيم</label>
+                <select id="pos-sys">
+                  ${systems.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join("")}
+                </select>
+              </div>
+              <div class="form-group">
+                <label>النوع</label>
+                <select id="pos-service-type">
+                  <option value="dropin_session">حصة منفصلة واحدة</option>
+                  <option value="monthly">اشتراك جديد — شهري</option>
+                  <option value="quarterly">اشتراك جديد — ربع سنوي</option>
+                  <option value="semiannual">اشتراك جديد — نصف سنوي</option>
+                  <option value="annual">اشتراك جديد — سنوي</option>
+                  <option value="custom">اشتراك جديد — برنامج مخصص</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label>السعر (ج.م)</label>
+                <input type="number" step="0.01" id="pos-service-price" value="0" />
+              </div>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" id="pos-add-service">+ إضافة إلى الفاتورة</button>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">منتجات المخزون (${products.length})</h3>
+              <input id="pos-prod-search" type="text" placeholder="بحث عن منتج..." value="${esc(state.cashierProductSearch)}" style="width:180px;" />
+            </div>
+            <div class="form-grid" style="grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));">
+              ${products.length === 0 ? `<p class="text-muted">لا توجد أصناف لهذا الفرع.</p>` : products.map((p) => {
+                const isLow = p.stockSaleUnits <= p.lowStockThreshold;
+                const isOut = p.stockSaleUnits <= 0;
+                return `
+                  <div class="kpi-card" style="padding:12px; border-color:${isOut ? "var(--danger)" : isLow ? "var(--primary)" : "var(--border)"}; display:flex; flex-direction:column; gap:6px;">
+                    <div class="fw-bold" style="font-size:13px;">${esc(p.name)}</div>
+                    <div class="text-muted" style="font-size:11px;">${esc(p.category)} • <strong>${fmtNum(p.sellPricePerSaleUnit)} ج.م</strong></div>
+                    <div>
+                      ${isOut
+                        ? `<span class="badge badge-danger">نفذ المخزون!</span>`
+                        : isLow
+                          ? `<span class="badge badge-warning">تنبيه قرب نفاذ: ${p.stockSaleUnits} ${esc(p.saleUnit)}</span>`
+                          : `<span class="badge badge-success">متاح: ${p.stockSaleUnits} ${esc(p.saleUnit)}</span>`}
+                    </div>
+                    <button type="button" class="btn btn-success btn-sm" data-pos-prod="${esc(p.id)}" ${isOut ? "disabled" : ""}>+ إضافة للسلة</button>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          </div>
+        </div>
+
+        <!-- Right/End Column: Cart & Checkout -->
+        <div class="card" style="position:sticky; top:76px; border-color: rgba(245,158,11,0.45);">
+          <div class="card-header">
+            <h3 class="card-title">🧾 الفاتورة الحالية (${state.cashierCart.length})</h3>
+            ${state.cashierCart.length ? `<button type="button" class="btn btn-danger btn-sm" id="pos-clear-cart">مسح السلة</button>` : ""}
+          </div>
+
+          <div class="table-wrap mb-2">
+            <table>
+              <thead><tr><th>البند</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th><th></th></tr></thead>
+              <tbody>
+                ${state.cashierCart.length === 0
+                  ? `<tr><td colspan="5" class="text-muted" style="text-align:center;">السلة فارغة — أضف حصة أو اشتراكاً أو منتجاً</td></tr>`
+                  : state.cashierCart.map((it, idx) => `
+                    <tr>
+                      <td>
+                        <div class="fw-bold">${esc(it.label)}</div>
+                        <small class="text-muted">${it.kind === "existing_checkin" ? "خصم حصة" : it.kind === "dropin_session" ? "حصة منفصلة" : it.kind === "new_subscription" ? "اشتراك جديد" : "منتج"}</small>
+                      </td>
+                      <td>
+                        ${it.kind === "product"
+                          ? `<input type="number" min="1" value="${it.qty}" data-cart-qty="${idx}" style="width:62px; padding:4px 6px;" />`
+                          : it.qty}
+                      </td>
+                      <td>${fmtNum(it.unitPrice)}</td>
+                      <td class="fw-bold">${fmtNum(it.unitPrice * it.qty)}</td>
+                      <td><button type="button" class="btn btn-danger btn-sm" data-cart-del="${idx}">✕</button></td>
+                    </tr>
+                  `).join("")}
+              </tbody>
+            </table>
+          </div>
+
+          <div class="kpi-grid" style="grid-template-columns: 1fr 1fr; margin-bottom:12px;">
+            <div class="kpi-card primary" style="padding:12px;">
+              <div class="kpi-label">المبلغ المطلوب</div>
+              <div class="kpi-value">${fmtNum(total)} ج.م</div>
+            </div>
+            <div class="kpi-card ${paidNum >= total && total > 0 ? "success" : "danger"}" style="padding:12px;">
+              <div class="kpi-label">${change >= 0 ? "الباقي للعميل" : "المتبقي على العميل"}</div>
+              <div class="kpi-value" id="pos-change-display">${fmtNum(Math.abs(change))} ج.م</div>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <div class="form-group">
+              <label>المبلغ المدفوع (ج.م)</label>
+              <input id="pos-paid" type="number" step="0.01" placeholder="مثلاً: 100" value="${esc(state.cashierPaid)}" />
+            </div>
+            <div class="form-group">
+              <label>طريقة الدفع</label>
+              <select id="pos-method">
+                <option value="cash" ${state.cashierMethod === "cash" ? "selected" : ""}>نقدي (كاش)</option>
+                <option value="card" ${state.cashierMethod === "card" ? "selected" : ""}>بطاقة / فيزا</option>
+                <option value="wallet" ${state.cashierMethod === "wallet" ? "selected" : ""}>محفظة إلكترونية</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-group">
+            <label>ملاحظة</label>
+            <input id="pos-note" type="text" placeholder="اختياري" value="${esc(state.cashierNote)}" />
+          </div>
+          <div class="flex mb-2">
+            <button type="button" class="btn btn-secondary btn-sm" data-quick-paid="${total}">دفع المضبوط (${fmtNum(total)})</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-quick-paid="100">100</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-quick-paid="200">200</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-quick-paid="500">500</button>
+          </div>
+          <button type="button" class="btn btn-primary" id="pos-checkout-btn" style="width:100%; padding:12px; font-size:15px;" ${state.cashierCart.length === 0 ? "disabled" : ""}>
+            ✅ تأكيد وحفظ في اليومية
+          </button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header"><h3 class="card-title">آخر إيصالات اليوم في هذا الفرع (${recentTxs.length})</h3></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>الوقت</th><th>العميل</th><th>التفاصيل</th><th>المطلوب</th><th>المدفوع</th><th>الباقي</th></tr></thead>
+            <tbody>
+              ${recentTxs.length === 0 ? `<tr><td colspan="6" class="text-muted" style="text-align:center;">لا توجد إيصالات مسجلة اليوم بعد</td></tr>` : recentTxs.map((t) => `
+                <tr>
+                  <td>${esc(t.time || t.date)}</td>
+                  <td class="fw-bold">${esc(t.customerName)}</td>
+                  <td>${(t.items || []).map((i) => `<span class="badge badge-info" style="margin:2px;">${esc(i.label)} ×${i.qty}</span>`).join("")}</td>
+                  <td>${fmtNum(t.totalAmount)}</td>
+                  <td class="text-success">${fmtNum(t.amountPaid)}</td>
+                  <td class="text-primary fw-bold">${fmtNum(t.changeDue)}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    // Auto-fill service price based on system + service type
+    const syncServicePrice = () => {
+      const sys = systems.find((s) => s.id === el.querySelector("#pos-sys").value);
+      const st = el.querySelector("#pos-service-type").value;
+      const key = st === "dropin_session" ? "session" : st;
+      el.querySelector("#pos-service-price").value = sys ? (sys.pricing[key] || 0) : 0;
+    };
+    syncServicePrice();
+    el.querySelector("#pos-sys").onchange = syncServicePrice;
+    el.querySelector("#pos-service-type").onchange = syncServicePrice;
+
+    el.querySelector("#pos-branch").onchange = (e) => {
+      state.cashierBranch = e.target.value;
+      state.cashierCart = [];
+      renderCashier(el);
+    };
+    el.querySelector("#pos-customer").oninput = (e) => { state.cashierCustomerName = e.target.value; };
+    el.querySelector("#pos-prod-search").oninput = (e) => { state.cashierProductSearch = e.target.value; renderCashier(el); };
+    el.querySelector("#pos-method").onchange = (e) => { state.cashierMethod = e.target.value; };
+    el.querySelector("#pos-note").oninput = (e) => { state.cashierNote = e.target.value; };
+
+    el.querySelector("#pos-paid").oninput = (e) => {
+      state.cashierPaid = e.target.value;
+      const pVal = e.target.value === "" ? 0 : Number(e.target.value);
+      const ch = Math.round((pVal - total) * 100) / 100;
+      el.querySelector("#pos-change-display").textContent = `${fmtNum(Math.abs(ch))} ج.م`;
+    };
+    el.querySelectorAll("[data-quick-paid]").forEach((b) => b.onclick = () => {
+      state.cashierPaid = b.dataset.quickPaid;
+      renderCashier(el);
+    });
+
+    el.querySelector("#pos-add-checkin").onclick = () => {
+      const pid = el.querySelector("#pos-existing-player").value;
+      if (!pid) return toast("اختر لاعباً مشتركاً أولاً", "warning");
+      const pl = players.find((p) => p.id === pid);
+      if (!pl) return;
+      state.cashierCustomerName = pl.fullName;
+      state.cashierCart.push({
+        kind: "existing_checkin",
+        playerId: pl.id,
+        label: `حضور اشتراك: ${pl.fullName} (${core.getSystemName(pl.systemId)})`,
+        qty: 1,
+        unitPrice: 0
+      });
+      renderCashier(el);
+    };
+
+    el.querySelector("#pos-add-service").onclick = () => {
+      const sysId = el.querySelector("#pos-sys").value;
+      const sys = systems.find((s) => s.id === sysId);
+      const st = el.querySelector("#pos-service-type").value;
+      const price = Number(el.querySelector("#pos-service-price").value || 0);
+      if (!sys) return;
+      if (st === "dropin_session") {
+        state.cashierCart.push({
+          kind: "dropin_session",
+          systemId: sys.id,
+          label: `حصة منفصلة: ${sys.name}`,
+          qty: 1,
+          unitPrice: price
+        });
+      } else {
+        const subMeta = C.SUBSCRIPTION_TYPES.find((t) => t.key === st);
+        state.cashierCart.push({
+          kind: "new_subscription",
+          systemId: sys.id,
+          subscriptionType: st,
+          label: `اشتراك ${subMeta ? subMeta.label : st}: ${sys.name}`,
+          qty: 1,
+          unitPrice: price
+        });
+      }
+      renderCashier(el);
+    };
+
+    el.querySelectorAll("[data-pos-prod]").forEach((btn) => btn.onclick = () => {
+      const prod = allProducts.find((p) => p.id === btn.dataset.posProd);
+      if (!prod) return;
+      const existing = state.cashierCart.find((it) => it.kind === "product" && it.itemId === prod.id);
+      if (existing) {
+        if (existing.qty + 1 > prod.stockSaleUnits) return toast("الكمية المطلوبة أكبر من المتاح في المخزون", "danger");
+        existing.qty += 1;
+      } else {
+        state.cashierCart.push({
+          kind: "product",
+          itemId: prod.id,
+          label: prod.name,
+          qty: 1,
+          unitPrice: prod.sellPricePerSaleUnit
+        });
+      }
+      renderCashier(el);
+    });
+
+    el.querySelectorAll("[data-cart-qty]").forEach((inp) => inp.onchange = () => {
+      const idx = Number(inp.dataset.cartQty);
+      state.cashierCart[idx].qty = Math.max(1, Number(inp.value || 1));
+      renderCashier(el);
+    });
+    el.querySelectorAll("[data-cart-del]").forEach((btn) => btn.onclick = () => {
+      state.cashierCart.splice(Number(btn.dataset.cartDel), 1);
+      renderCashier(el);
+    });
+    el.querySelector("#pos-clear-cart")?.addEventListener("click", () => {
+      state.cashierCart = [];
+      state.cashierPaid = "";
+      renderCashier(el);
+    });
+
+    el.querySelector("#pos-checkout-btn").onclick = safeRun(async () => {
+      const res = await core.checkoutCashierTransaction({
+        branchId: state.cashierBranch,
+        customerName: state.cashierCustomerName,
+        items: state.cashierCart,
+        amountPaid: state.cashierPaid === "" ? total : Number(state.cashierPaid),
+        paymentMethod: state.cashierMethod,
+        note: state.cashierNote
+      });
+      toast(`تم حفظ الإيصال! المطلوب: ${fmtNum(res.transaction.totalAmount)} | المدفوع: ${fmtNum(res.transaction.amountPaid)} | الباقي: ${fmtNum(res.transaction.changeDue)} ج.م`, "success");
+      if (res.lowStockAlerts.length > 0) {
+        res.lowStockAlerts.forEach((a) => toast(`⚠️ تنبيه قرب نفاذ المخزون: ${a.name} (المتبقي ${a.remaining} ${a.unit})`, "danger"));
+      }
+      state.cashierCart = [];
+      state.cashierPaid = "";
+      state.cashierCustomerName = "";
+      state.cashierNote = "";
+      renderApp();
+    });
+  }
+
+  /* --------------------------------------------------------------------------
+   * 12. Super Admin Only Daily Journal Dashboard
+   * -------------------------------------------------------------------------- */
+  function renderDailyJournal(el) {
+    if (core.currentUser?.roleId !== "super_admin") {
+      el.innerHTML = `<div class="notice notice-danger">⛔ هذه الشاشة مخصصة للمدير العام (Super Admin) فقط.</div>`;
+      return;
+    }
+    const journal = core.getSuperAdminDailyJournal({ date: state.dailyDate, branchId: state.dailyBranch });
+    const branches = core.getBranches();
+
+    el.innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">🛡️ داشبورد اليومية (المدير العام فقط) — ${esc(journal.date)}</h3>
+          <div class="flex">
+            <input type="date" id="dj-date" value="${esc(state.dailyDate)}" style="width:auto;" />
+            <select id="dj-branch" style="width:auto;">
+              <option value="all" ${state.dailyBranch === "all" ? "selected" : ""}>كل الفروع (${branches.length})</option>
+              ${branches.map((b) => `<option value="${esc(b.id)}" ${state.dailyBranch === b.id ? "selected" : ""}>${esc(b.name)}</option>`).join("")}
+            </select>
+            <button class="btn btn-success btn-sm" id="dj-export-csv">تصدير Excel / CSV</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card success"><div class="kpi-label">إجمالي إيراد اليوم</div><div class="kpi-value">${fmtNum(journal.totals.totalRev)} ج.م</div><div class="kpi-sub">اشتراكات: ${fmtNum(journal.totals.subsRev)} | حصص: ${fmtNum(journal.totals.sessionsRev)} | مبيعات: ${fmtNum(journal.totals.salesRev)}</div></div>
+          <div class="kpi-card info"><div class="kpi-label">إجمالي الحصص المسجلة</div><div class="kpi-value">${journal.totals.checkinsCount + journal.totals.sessionsCount}</div><div class="kpi-sub">حضور اشتراك: ${journal.totals.checkinsCount} | حصص منفصلة: ${journal.totals.sessionsCount}</div></div>
+          <div class="kpi-card primary"><div class="kpi-label">صافي ربح مبيعات اليوم</div><div class="kpi-value">${fmtNum(journal.totals.salesProfit)} ج.م</div><div class="kpi-sub">إجمالي مبيعات المنتجات: ${fmtNum(journal.totals.salesRev)} ج.م</div></div>
+          <div class="kpi-card"><div class="kpi-label">حركة الكاشير (إيصالات)</div><div class="kpi-value">${journal.totals.txCount}</div><div class="kpi-sub">مدفوع: ${fmtNum(journal.totals.totalPaidPOS)} | باقي مُردود: ${fmtNum(journal.totals.totalChangePOS)}</div></div>
+        </div>
+
+        <h4 class="card-title mb-2">تفصيل اليومية لكل فرع</h4>
+        <div class="table-wrap mb-2">
+          <table>
+            <thead>
+              <tr><th>الفرع</th><th>الإيصالات</th><th>حضور اشتراك</th><th>حصص منفصلة</th><th>إيراد اشتراكات</th><th>إيراد حصص</th><th>مبيعات منتجات</th><th>ربح المنتجات</th><th>إجمالي اليوم</th></tr>
+            </thead>
+            <tbody>
+              ${journal.byBranch.map((b) => `
+                <tr>
+                  <td class="fw-bold">${esc(b.branchName)}</td>
+                  <td>${b.txCount}</td>
+                  <td>${b.checkinsCount}</td>
+                  <td>${b.sessionsCount}</td>
+                  <td>${fmtNum(b.subsRev)}</td>
+                  <td>${fmtNum(b.sessionsRev)}</td>
+                  <td>${fmtNum(b.salesRev)}</td>
+                  <td class="text-success">${fmtNum(b.salesProfit)}</td>
+                  <td class="fw-bold text-primary">${fmtNum(b.totalRev)} ج.م</td>
+                </tr>
+              `).join("")}
+              <tr style="background: rgba(245,158,11,0.12); font-weight:800;">
+                <td>الإجمالي الكلي</td>
+                <td>${journal.totals.txCount}</td>
+                <td>${journal.totals.checkinsCount}</td>
+                <td>${journal.totals.sessionsCount}</td>
+                <td>${fmtNum(journal.totals.subsRev)}</td>
+                <td>${fmtNum(journal.totals.sessionsRev)}</td>
+                <td>${fmtNum(journal.totals.salesRev)}</td>
+                <td class="text-success">${fmtNum(journal.totals.salesProfit)}</td>
+                <td class="text-primary">${fmtNum(journal.totals.totalRev)} ج.م</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header"><h3 class="card-title">سجل جميع إيصالات الكاشير لهذا اليوم (${journal.transactions.length})</h3></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>الوقت</th><th>الفرع</th><th>العميل</th><th>الكاشير</th><th>التفاصيل</th><th>المطلوب</th><th>المدفوع</th><th>الباقي</th></tr></thead>
+            <tbody>
+              ${journal.transactions.length === 0 ? `<tr><td colspan="8" class="text-muted" style="text-align:center;">لا توجد إيصالات كاشير مسجلة في هذا التاريخ</td></tr>` : journal.transactions.map((t) => `
+                <tr>
+                  <td>${esc(t.time || t.date)}</td>
+                  <td>${esc(core.getBranchName(t.branchId))}</td>
+                  <td class="fw-bold">${esc(t.customerName)}</td>
+                  <td>${esc(t.cashierName)}</td>
+                  <td>${(t.items || []).map((i) => `<span class="badge badge-info" style="margin:2px;">${esc(i.label)} ×${i.qty}</span>`).join("")}</td>
+                  <td>${fmtNum(t.totalAmount)}</td>
+                  <td class="text-success">${fmtNum(t.amountPaid)}</td>
+                  <td class="text-primary fw-bold">${fmtNum(t.changeDue)}</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    el.querySelector("#dj-date").onchange = (e) => { state.dailyDate = e.target.value; renderDailyJournal(el); };
+    el.querySelector("#dj-branch").onchange = (e) => { state.dailyBranch = e.target.value; renderDailyJournal(el); };
+    el.querySelector("#dj-export-csv").onclick = safeRun(() => {
+      downloadFile(`energy-gym-daily-journal-${journal.date}.csv`, core.exportDailyJournalCSV(journal), "text/csv;charset=utf-8");
+      toast("تم تصدير تقرير اليومية إلى Excel/CSV", "success");
+    });
   }
 
   /* --------------------------------------------------------------------------
