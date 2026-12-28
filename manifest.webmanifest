@@ -1,0 +1,28 @@
+{
+  "name": "Energy GYM - إدارة سلسلة الأندية الرياضية",
+  "short_name": "Energy GYM",
+  "description": "نظام متكامل لإدارة سلسلة أندية Energy GYM الرياضية يعمل Offline-First مع تقارير مالية وإدارة مخزون وصلاحيات ومزامنة مستقبلية.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "dir": "rtl",
+  "lang": "ar",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": ["business", "fitness", "finance", "productivity"]
+}

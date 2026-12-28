@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Energy GYM - إدارة سلسلة الأندية الرياضية</title>
+  <meta name="description" content="نظام متكامل لإدارة سلسلة أندية Energy GYM يعمل Offline-First مع إدارة الفروع واللاعبين والمخزون والمصروفات وتقارير الأرباح." />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Energy GYM" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Login Screen -->
+  <section id="login-screen" class="login-screen">
+    <div class="login-card">
+      <div class="brand-logo">
+        <img src="./icons/icon-192.png" alt="Energy GYM" />
+        <div>
+          <h1 class="brand-title" id="login-gym-name">Energy GYM</h1>
+          <p class="brand-sub">نظام إدارة سلسلة الأندية الرياضية (Offline-First)</p>
+        </div>
+      </div>
+
+      <form id="login-form" autocomplete="off">
+        <div class="form-group">
+          <label for="login-username">اسم المستخدم</label>
+          <input id="login-username" type="text" placeholder="أدخل اسم المستخدم" required />
+        </div>
+        <div class="form-group">
+          <label for="login-password">كلمة المرور</label>
+          <input id="login-password" type="password" placeholder="أدخل كلمة المرور" required />
+        </div>
+        <div id="login-error" class="notice notice-danger hidden"></div>
+        <button type="submit" class="btn btn-primary" style="width: 100%; margin-top: 8px;">تسجيل الدخول</button>
+      </form>
+
+      <div class="login-hint">
+        <strong>الدخول الافتراضي للمدير العام (Super Admin):</strong><br />
+        المستخدم: <code>admin</code> &nbsp;|&nbsp; كلمة المرور: <code>Energy@2026</code><br />
+        <span class="text-muted">يُنصح بتغيير كلمة المرور فور تسجيل الدخول من صفحة الإعدادات.</span>
+      </div>
+      <div class="mt-2" style="display:flex; justify-content:space-between; gap:8px;">
+        <button type="button" id="login-import-accounts-btn" class="btn btn-secondary btn-sm" style="flex:1;">استيراد حسابات موظفين (.json)</button>
+        <input type="file" id="login-import-accounts-input" accept=".json,application/json" class="hidden" />
+      </div>
+    </div>
+  </section>
+
+  <!-- App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <div id="sidebar-overlay" class="sidebar-overlay"></div>
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <div class="sidebar-brand">
+          <img src="./icons/icon-192.png" alt="Energy GYM" />
+          <div>
+            <h1 id="sidebar-gym-name">Energy GYM</h1>
+            <small id="sidebar-user-badge">Super Admin</small>
+          </div>
+        </div>
+        <button id="close-sidebar-btn" class="menu-btn" aria-label="إغلاق">✕</button>
+      </div>
+
+      <nav id="nav-list" class="nav-list"></nav>
+
+      <div class="sidebar-footer">
+        <div class="flex justify-between mb-2">
+          <span id="network-status" class="badge badge-success">متصل محلياً</span>
+          <span id="sw-version-badge" class="badge badge-info">v2.0.0</span>
+        </div>
+        <button id="logout-btn" class="btn btn-danger btn-sm" style="width:100%;">تسجيل الخروج</button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div class="topbar-right">
+          <button id="open-sidebar-btn" class="menu-btn" aria-label="القائمة">☰</button>
+          <h2 id="page-title" class="page-title">لوحة التحكم</h2>
+        </div>
+        <div class="topbar-left">
+          <select id="global-branch-filter" aria-label="تصفية الفرع"></select>
+          <button id="install-pwa-btn" class="btn btn-info btn-sm hidden">تثبيت التطبيق</button>
+          <button id="quick-sync-status-btn" class="btn btn-secondary btn-sm">المزامنة</button>
+        </div>
+      </header>
+
+      <div id="main-content" class="content"></div>
+    </main>
+  </div>
+
+  <!-- Modal Host -->
+  <div id="modal-root" class="modal-backdrop hidden"></div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="./core.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
