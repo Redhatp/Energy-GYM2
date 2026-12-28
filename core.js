@@ -461,6 +461,14 @@
         await this._seedInitialData();
         await this._loadAllIntoCache();
       }
+      // Auto-migrate existing roles to include use_cashier if upgrading from v2.0.0
+      for (const roleId of ["branch_manager", "shift_supervisor", "reception"]) {
+        const r = (this._cache.roles || []).find((x) => x.id === roleId);
+        if (r && Array.isArray(r.permissions) && !r.permissions.includes("use_cashier")) {
+          r.permissions.push("use_cashier");
+          await this._put("roles", { ...r, updatedAt: nowISO(), syncStatus: "pending" });
+        }
+      }
       const syncSetting = this.getSetting("sync_config");
       if (syncSetting && syncSetting.value) {
         this.cloud.updateConfig(syncSetting.value);

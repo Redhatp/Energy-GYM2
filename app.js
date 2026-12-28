@@ -2025,7 +2025,16 @@
     window.addEventListener("offline", updateNetworkBadge);
 
     if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("./sw.js").catch(() => {});
+      navigator.serviceWorker.register("./sw.js").then((reg) => {
+        if (reg && reg.update) reg.update();
+      }).catch(() => {});
+      let swReloading = false;
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        if (!swReloading) {
+          swReloading = true;
+          window.location.reload();
+        }
+      });
     }
 
     window.addEventListener("beforeinstallprompt", (e) => {
